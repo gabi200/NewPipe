@@ -21,6 +21,14 @@ object PoTokenProviderImpl : PoTokenProvider {
     private var webPoTokenVisitorData: String? = null
     private var webPoTokenStreamingPot: String? = null
     private var webPoTokenGenerator: PoTokenGenerator? = null
+    private var invalidated = false
+
+    @JvmStatic
+    fun invalidate() {
+        synchronized(WebPoTokenGenLock) {
+            invalidated = true
+        }
+    }
 
     override fun getWebClientPoToken(videoId: String): PoTokenResult? {
         if (!webViewSupported || webViewBadImpl) {
@@ -56,7 +64,7 @@ object PoTokenProviderImpl : PoTokenProvider {
 
         val (poTokenGenerator, visitorData, streamingPot, hasBeenRecreated) =
             synchronized(WebPoTokenGenLock) {
-                val shouldRecreate = webPoTokenGenerator == null || forceRecreate ||
+                val shouldRecreate = webPoTokenGenerator == null || forceRecreate || invalidated ||
                     webPoTokenGenerator!!.isExpired()
 
                 if (shouldRecreate) {
@@ -84,6 +92,7 @@ object PoTokenProviderImpl : PoTokenProvider {
                     // any other (player) tokens.
                     webPoTokenStreamingPot = webPoTokenGenerator!!
                         .generatePoToken(webPoTokenVisitorData!!).blockingGet()
+                    invalidated = false
                 }
 
                 return@synchronized Quadruple(

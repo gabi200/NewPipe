@@ -99,6 +99,7 @@ import org.schabi.newpipe.player.event.PlayerEventListener;
 import org.schabi.newpipe.player.event.PlayerServiceEventListener;
 import org.schabi.newpipe.player.helper.AudioReactor;
 import org.schabi.newpipe.player.helper.CustomRenderersFactory;
+import org.schabi.newpipe.player.helper.Http403RecoveryHelper;
 import org.schabi.newpipe.player.helper.LoadController;
 import org.schabi.newpipe.player.helper.PlayerDataSource;
 import org.schabi.newpipe.player.helper.PlayerHelper;
@@ -121,11 +122,13 @@ import org.schabi.newpipe.player.ui.PopupPlayerUi;
 import org.schabi.newpipe.player.ui.VideoPlayerUi;
 import org.schabi.newpipe.util.DependentPreferenceHelper;
 import org.schabi.newpipe.util.ExtractorHelper;
+import org.schabi.newpipe.util.InfoCache;
 import org.schabi.newpipe.util.ListHelper;
 import org.schabi.newpipe.util.NavigationHelper;
 import org.schabi.newpipe.util.SerializedCache;
 import org.schabi.newpipe.util.StreamTypeUtil;
 import org.schabi.newpipe.util.image.CoilHelper;
+import org.schabi.newpipe.util.potoken.PoTokenProviderImpl;
 
 import java.util.List;
 import java.util.Objects;
@@ -222,6 +225,8 @@ public final class Player implements PlaybackListener, Listener {
     private final VideoPlaybackResolver videoResolver;
     @NonNull
     private final AudioPlaybackResolver audioResolver;
+    @NonNull
+    private final Http403RecoveryHelper http403RecoveryHelper = new Http403RecoveryHelper();
 
     private final PlayerService service; //TODO try to remove and replace everything with context
 
@@ -614,6 +619,7 @@ public final class Player implements PlaybackListener, Listener {
 
         playQueue = queue;
         playQueue.init();
+        http403RecoveryHelper.reset();
         reloadPlayQueueManager();
 
         UIs.call(PlayerUi::initPlayback);
@@ -1567,8 +1573,14 @@ public final class Player implements PlaybackListener, Listener {
                 // switching to the buffering state
                 onBuffering();
                 break;
-            case ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE:
             case ERROR_CODE_IO_BAD_HTTP_STATUS:
+                if (tryRecoverFromHttp403(error)) {
+                    isCatchableException = true;
+                } else if (!exoPlayerIsNull() && playQueue != null) {
+                    playQueue.error();
+                }
+                break;
+            case ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE:
             case ERROR_CODE_IO_FILE_NOT_FOUND:
             case ERROR_CODE_IO_NO_PERMISSION:
             case ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED:
@@ -1604,6 +1616,41 @@ public final class Player implements PlaybackListener, Listener {
         if (fragmentListener != null) {
             fragmentListener.onPlayerError(error, isCatchableException);
         }
+    }
+
+    private boolean tryRecoverFromHttp403(@NonNull final PlaybackException error) {
+        if (!Http403RecoveryHelper.isHttp403Error(error)
+                || exoPlayerIsNull()
+                || playQueue == null) {
+            return false;
+        }
+
+        final PlayQueueItem item = playQueue.getItem();
+        if (item == null) {
+            return false;
+        }
+
+        // Always evict the stale cached StreamInfo on HTTP 403 so subsequent playback
+        // (whether automatic recovery or manual retry) fetches fresh stream URLs.
+        InfoCache.getInstance().removeInfo(
+                item.getServiceId(), item.getUrl(), InfoCache.Type.STREAM);
+        if (item.getServiceId() == YouTube.getServiceId()) {
+            PoTokenProviderImpl.invalidate();
+        }
+
+        if (!http403RecoveryHelper.recordAttemptAndShouldRecover(item)) {
+            return false;
+        }
+
+        Log.w(TAG, "HTTP 403 encountered during playback, refreshing stream info and reloading");
+        final boolean hasPendingRecovery =
+                item.getRecoveryPosition() != PlayQueueItem.RECOVERY_UNSET;
+        final boolean hasTimeline = !simpleExoPlayer.getCurrentTimeline().isEmpty();
+        if (hasTimeline || !hasPendingRecovery) {
+            setRecovery();
+        }
+        reloadPlayQueueManager();
+        return true;
     }
 
     private void createErrorNotification(@NonNull final PlaybackException error) {
