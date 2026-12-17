@@ -35,11 +35,15 @@ import android.view.MenuInflater
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.edit
+import androidx.core.content.getSystemService
 import androidx.core.os.bundleOf
 import androidx.core.view.isVisible
+import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.ViewModelProvider
 import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.GridLayoutManager
@@ -96,6 +100,10 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     @JvmField
     var listState: Parcelable? = null
 
+    @State
+    @JvmField
+    var searchQuery: String = ""
+
     private var groupId = FeedGroupEntity.GROUP_ALL_ID
     private var groupName = ""
     private var oldestSubscriptionUpdate: OffsetDateTime? = null
@@ -105,6 +113,9 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     private var onSettingsChangeListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var updateListViewModeOnResume = false
     private var isRefreshing = false
+    private var currentProgressState: FeedState.ProgressState? = null
+    private var lastSourceItems: List<StreamItem>? = null
+    private var allFeedItems: List<StreamItem> = emptyList()
 
     private var lastNewItemsCount = 0
 
@@ -148,6 +159,9 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
         feedBinding.itemsList.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                    hideSearchKeyboard()
+                }
                 // Check if we scrolled to the top
                 if (newState == RecyclerView.SCROLL_STATE_IDLE &&
                     !recyclerView.canScrollVertically(-1)
@@ -165,6 +179,7 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     override fun onPause() {
         super.onPause()
+        hideSearchKeyboard()
         listState = feedBinding.itemsList.layoutManager?.onSaveInstanceState()
     }
 
@@ -198,6 +213,7 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     private fun setupListViewMode() {
         // does everything needed to setup the layouts for grid or list modes
+        lastSourceItems = null
         groupAdapter.spanCount = if (shouldUseGridLayout(context)) getGridSpanCountStreams(context) else 1
         feedBinding.itemsList.layoutManager = GridLayoutManager(requireContext(), groupAdapter.spanCount).apply {
             spanSizeLookup = groupAdapter.spanSizeLookup
@@ -211,6 +227,69 @@ class FeedFragment : BaseStateFragment<FeedState>() {
         feedBinding.newItemsLoadedButton.setOnClickListener {
             hideNewItemsLoaded(true)
             feedBinding.itemsList.scrollToPosition(0)
+        }
+
+        if (searchQuery.isNotEmpty()) {
+            feedBinding.feedSearchEditText.setText(searchQuery)
+        }
+        feedBinding.feedSearchClearButton.isVisible = searchQuery.isNotEmpty()
+
+        feedBinding.feedSearchEditText.doOnTextChanged { text, _, _, _ ->
+            val newQuery = text?.toString().orEmpty()
+            feedBinding.feedSearchClearButton.isVisible = newQuery.isNotEmpty()
+            if (newQuery != searchQuery) {
+                searchQuery = newQuery
+                applySearchFilter()
+            }
+        }
+        feedBinding.feedSearchEditText.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                hideSearchKeyboard()
+                true
+            } else {
+                false
+            }
+        }
+        feedBinding.feedSearchClearButton.setOnClickListener {
+            feedBinding.feedSearchEditText.setText("")
+            hideSearchKeyboard()
+        }
+    }
+
+    private fun hideSearchKeyboard() {
+        val binding = _feedBinding ?: return
+        if (binding.feedSearchEditText.hasFocus()) {
+            binding.feedSearchEditText.clearFocus()
+            requireContext().getSystemService<InputMethodManager>()
+                ?.hideSoftInputFromWindow(binding.feedSearchEditText.windowToken, 0)
+        }
+    }
+
+    private fun applySearchFilter() {
+        if (_feedBinding == null) return
+        val filteredItems = filterFeedItems(allFeedItems, searchQuery)
+        groupAdapter.updateAsync(filteredItems, false) {
+            if (_feedBinding == null) return@updateAsync
+            if (filteredItems.isNotEmpty()) {
+                feedBinding.itemsList.scrollToPosition(0)
+            }
+        }
+        updateContentVisibility(hasFilteredItems = filteredItems.isNotEmpty())
+    }
+
+    private fun updateContentVisibility(hasFilteredItems: Boolean) {
+        if (isRefreshing) {
+            if (hasFilteredItems) {
+                emptyStateView?.animate(false, 150)
+                feedBinding.itemsList.animate(true, 0)
+            } else {
+                feedBinding.itemsList.animateHideRecyclerViewAllowingScrolling()
+                emptyStateView?.animate(true, 200)
+            }
+        } else if (hasFilteredItems) {
+            hideLoading()
+        } else {
+            showEmptyState()
         }
     }
 
@@ -309,6 +388,8 @@ class FeedFragment : BaseStateFragment<FeedState>() {
         tryGetNewItemsLoadedButton()?.clearAnimation()
 
         feedBinding.itemsList.adapter = null
+        lastSourceItems = null
+        allFeedItems = emptyList()
         _feedBinding = null
         super.onDestroyView()
     }
@@ -320,8 +401,39 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     override fun showLoading() {
         super.showLoading()
         feedBinding.itemsList.animateHideRecyclerViewAllowingScrolling()
+        feedBinding.searchBarContainer.animate(false, 0)
         feedBinding.refreshRootView.animate(false, 0)
+        feedBinding.refreshProgressBar.isVisible = false
         feedBinding.loadingProgressText.animate(true, 200)
+        feedBinding.swipeRefreshLayout.isRefreshing = true
+        isRefreshing = true
+    }
+
+    private fun showRefreshingWithContent(
+        progressState: FeedState.ProgressState,
+        isIndeterminate: Boolean,
+        hasFilteredItems: Boolean
+    ) {
+        hideErrorPanel()
+        feedBinding.loadingProgressBar.animate(false, 0)
+        feedBinding.loadingProgressText.animate(false, 0)
+        if (hasFilteredItems) {
+            emptyStateView?.animate(false, 150)
+            feedBinding.itemsList.animate(true, 0)
+        } else {
+            feedBinding.itemsList.animateHideRecyclerViewAllowingScrolling()
+            emptyStateView?.animate(true, 200)
+        }
+        feedBinding.searchBarContainer.animate(true, 200)
+        feedBinding.refreshRootView.animate(true, 200)
+        feedBinding.refreshRootView.isClickable = false
+        feedBinding.refreshIcon.alpha = 0.4f
+        feedBinding.refreshProgressBar.isVisible = true
+        feedBinding.refreshProgressBar.isIndeterminate = isIndeterminate
+        if (!isIndeterminate) {
+            feedBinding.refreshProgressBar.max = progressState.maxProgress
+            feedBinding.refreshProgressBar.progress = progressState.currentProgress
+        }
         feedBinding.swipeRefreshLayout.isRefreshing = true
         isRefreshing = true
     }
@@ -329,7 +441,11 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     override fun hideLoading() {
         super.hideLoading()
         feedBinding.itemsList.animate(true, 0)
+        feedBinding.searchBarContainer.animate(true, 200)
         feedBinding.refreshRootView.animate(true, 200)
+        feedBinding.refreshRootView.isClickable = true
+        feedBinding.refreshIcon.alpha = 1f
+        feedBinding.refreshProgressBar.isVisible = false
         feedBinding.loadingProgressText.animate(false, 0)
         feedBinding.swipeRefreshLayout.isRefreshing = false
         isRefreshing = false
@@ -337,10 +453,16 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     override fun showEmptyState() {
         super.showEmptyState()
+        val showSearchBar = allFeedItems.isNotEmpty() || searchQuery.isNotBlank()
         feedBinding.itemsList.animateHideRecyclerViewAllowingScrolling()
+        feedBinding.searchBarContainer.animate(showSearchBar, if (showSearchBar) 200 else 0)
         feedBinding.refreshRootView.animate(true, 200)
+        feedBinding.refreshRootView.isClickable = true
+        feedBinding.refreshIcon.alpha = 1f
+        feedBinding.refreshProgressBar.isVisible = false
         feedBinding.loadingProgressText.animate(false, 0)
         feedBinding.swipeRefreshLayout.isRefreshing = false
+        isRefreshing = false
     }
 
     override fun handleResult(result: FeedState) {
@@ -355,32 +477,66 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     override fun handleError() {
         super.handleError()
+        currentProgressState = null
         feedBinding.itemsList.animateHideRecyclerViewAllowingScrolling()
+        feedBinding.searchBarContainer.animate(false, 0)
         feedBinding.refreshRootView.animate(false, 0)
+        feedBinding.refreshRootView.isClickable = true
+        feedBinding.refreshIcon.alpha = 1f
+        feedBinding.refreshProgressBar.isVisible = false
         feedBinding.loadingProgressText.animate(false, 0)
         feedBinding.swipeRefreshLayout.isRefreshing = false
         isRefreshing = false
     }
 
+    private fun currentItemVersion(): StreamItem.ItemVersion = when (getItemViewMode(requireContext())) {
+        ItemViewMode.GRID -> StreamItem.ItemVersion.GRID
+        ItemViewMode.CARD -> StreamItem.ItemVersion.CARD
+        else -> StreamItem.ItemVersion.NORMAL
+    }
+
+    private fun hasFeedItems(): Boolean = allFeedItems.isNotEmpty() || groupAdapter.itemCount > 0
+
     private fun handleProgressState(progressState: FeedState.ProgressState) {
-        showLoading()
+        currentProgressState = progressState
+
+        if (progressState.items.isNotEmpty() && lastSourceItems !== progressState.items) {
+            val itemVersion = currentItemVersion()
+            progressState.items.forEach { it.itemVersion = itemVersion }
+            lastSourceItems = progressState.items
+            allFeedItems = progressState.items
+            val filteredItems = filterFeedItems(allFeedItems, searchQuery)
+            groupAdapter.updateAsync(filteredItems, false, null)
+
+            listState?.run {
+                feedBinding.itemsList.layoutManager?.onRestoreInstanceState(this)
+                listState = null
+            }
+        }
 
         val isIndeterminate = progressState.currentProgress == -1 &&
             progressState.maxProgress == -1
-
-        feedBinding.loadingProgressText.text = if (!isIndeterminate) {
-            "${progressState.currentProgress}/${progressState.maxProgress}"
-        } else if (progressState.progressMessage > 0) {
-            getString(progressState.progressMessage)
-        } else {
-            "∞/∞"
-        }
-
-        feedBinding.loadingProgressBar.isIndeterminate = isIndeterminate ||
+        val progressBarIndeterminate = isIndeterminate ||
             (progressState.maxProgress > 0 && progressState.currentProgress == 0)
-        feedBinding.loadingProgressBar.progress = progressState.currentProgress
 
-        feedBinding.loadingProgressBar.max = progressState.maxProgress
+        if (hasFeedItems()) {
+            val hasFilteredItems = filterFeedItems(allFeedItems, searchQuery).isNotEmpty()
+            showRefreshingWithContent(progressState, progressBarIndeterminate, hasFilteredItems)
+        } else {
+            showLoading()
+
+            feedBinding.loadingProgressText.text = if (!isIndeterminate) {
+                "${progressState.currentProgress}/${progressState.maxProgress}"
+            } else if (progressState.progressMessage > 0) {
+                getString(progressState.progressMessage)
+            } else {
+                "∞/∞"
+            }
+
+            feedBinding.loadingProgressBar.isIndeterminate = progressBarIndeterminate
+            feedBinding.loadingProgressBar.max = progressState.maxProgress
+            feedBinding.loadingProgressBar.progress = progressState.currentProgress
+        }
     }
 
     private fun showInfoItemDialog(item: StreamInfoItem) {
@@ -393,7 +549,7 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     private val listenerStreamItem = object : OnItemClickListener, OnItemLongClickListener {
         override fun onItemClick(item: Item<*>, view: View) {
-            if (item is StreamItem && !isRefreshing) {
+            if (item is StreamItem && _feedBinding != null && feedBinding.itemsList.alpha > 0f) {
                 val stream = item.streamWithState.stream
                 NavigationHelper.openVideoDetailFragment(
                     requireContext(),
@@ -408,7 +564,7 @@ class FeedFragment : BaseStateFragment<FeedState>() {
         }
 
         override fun onItemLongClick(item: Item<*>, view: View): Boolean {
-            if (item is StreamItem && !isRefreshing) {
+            if (item is StreamItem && _feedBinding != null && feedBinding.itemsList.alpha > 0f) {
                 showInfoItemDialog(item.streamWithState.stream.toStreamInfoItem())
                 return true
             }
@@ -418,19 +574,22 @@ class FeedFragment : BaseStateFragment<FeedState>() {
 
     @SuppressLint("StringFormatMatches")
     private fun handleLoadedState(loadedState: FeedState.LoadedState) {
-        val itemVersion = when (getItemViewMode(requireContext())) {
-            ItemViewMode.GRID -> StreamItem.ItemVersion.GRID
-            ItemViewMode.CARD -> StreamItem.ItemVersion.CARD
-            else -> StreamItem.ItemVersion.NORMAL
-        }
+        currentProgressState = null
+        val itemVersion = currentItemVersion()
         loadedState.items.forEach { it.itemVersion = itemVersion }
+        lastSourceItems = loadedState.items
+        allFeedItems = loadedState.items
+        val filteredItems = filterFeedItems(allFeedItems, searchQuery)
 
         // This need to be saved in a variable as the update occurs async
         val oldOldestSubscriptionUpdate = oldestSubscriptionUpdate
+        val wasAtTop = listState == null && groupAdapter.itemCount > 0 &&
+            !feedBinding.itemsList.canScrollVertically(-1)
 
-        groupAdapter.updateAsync(loadedState.items, false) {
+        groupAdapter.updateAsync(filteredItems, false) {
+            if (_feedBinding == null) return@updateAsync
             oldOldestSubscriptionUpdate?.run {
-                highlightNewItemsAfter(oldOldestSubscriptionUpdate)
+                highlightNewItemsAfter(oldOldestSubscriptionUpdate, scrollToTopIfNeeded = wasAtTop)
             }
         }
 
@@ -456,7 +615,7 @@ class FeedFragment : BaseStateFragment<FeedState>() {
         }
         oldestSubscriptionUpdate = loadedState.oldestUpdate
 
-        if (loadedState.items.isEmpty()) {
+        if (filteredItems.isEmpty()) {
             showEmptyState()
         } else {
             hideLoading()
@@ -557,16 +716,33 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     }
 
     private fun updateRefreshViewState() {
-        feedBinding.refreshText.text = getString(
-            R.string.feed_oldest_subscription_update,
-            oldestSubscriptionUpdate?.let { Localization.relativeTime(it) } ?: "—"
-        )
+        val progressState = currentProgressState
+        if (isRefreshing && progressState != null) {
+            val isIndeterminate = progressState.currentProgress == -1 &&
+                progressState.maxProgress == -1
+            feedBinding.refreshText.text = when {
+                !isIndeterminate -> "${getString(R.string.feed_notification_loading)} " +
+                    "(${progressState.currentProgress}/${progressState.maxProgress})"
+
+                progressState.progressMessage > 0 -> getString(progressState.progressMessage)
+
+                else -> getString(R.string.feed_notification_loading)
+            }
+        } else {
+            feedBinding.refreshText.text = getString(
+                R.string.feed_oldest_subscription_update,
+                oldestSubscriptionUpdate?.let { Localization.relativeTime(it) } ?: "—"
+            )
+        }
     }
 
     /**
      * Highlights all items that are after the specified time
      */
-    private fun highlightNewItemsAfter(updateTime: OffsetDateTime) {
+    private fun highlightNewItemsAfter(
+        updateTime: OffsetDateTime,
+        scrollToTopIfNeeded: Boolean = false
+    ) {
         var highlightCount = 0
 
         var doCheck = true
@@ -619,7 +795,11 @@ class FeedFragment : BaseStateFragment<FeedState>() {
         )
 
         if (highlightCount > 0) {
-            showNewItemsLoaded()
+            if (scrollToTopIfNeeded) {
+                feedBinding.itemsList.scrollToPosition(0)
+            } else {
+                showNewItemsLoaded()
+            }
         }
 
         lastNewItemsCount = highlightCount
@@ -680,6 +860,9 @@ class FeedFragment : BaseStateFragment<FeedState>() {
     override fun doInitialLoadLogic() {}
 
     override fun reloadContent() {
+        if (isRefreshing) {
+            return
+        }
         hideNewItemsLoaded(false)
 
         getActivity()?.startService(
@@ -699,6 +882,20 @@ class FeedFragment : BaseStateFragment<FeedState>() {
             val feedFragment = FeedFragment()
             feedFragment.arguments = bundleOf(KEY_GROUP_ID to groupId, KEY_GROUP_NAME to groupName)
             return feedFragment
+        }
+
+        internal fun filterFeedItems(items: List<StreamItem>, query: String): List<StreamItem> {
+            val terms = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (terms.isEmpty()) {
+                return items
+            }
+            return items.filter { item ->
+                val stream = item.streamWithState.stream
+                terms.all { term ->
+                    stream.title.contains(term, ignoreCase = true) ||
+                        stream.uploader.contains(term, ignoreCase = true)
+                }
+            }
         }
     }
 }
